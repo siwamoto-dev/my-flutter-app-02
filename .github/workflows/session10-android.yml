@@ -1,0 +1,134 @@
+# Shiny-lab / Flutter Seminar Session 10. Test-only debug APK.
+name: Session 10 - Fetch USGS Data on Android
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lib/session10_main.dart'
+      - '.github/workflows/session10-android.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build-android:
+    name: Analyze, test and build API viewer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+      - name: Prepare Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Create Android project and add HTTP support
+        shell: bash
+        run: |
+          flutter --version
+          flutter create --platforms=android --org org.example --project-name=session10_quakes app
+          cp lib/session10_main.dart app/lib/main.dart
+          cd app
+          flutter pub add 'http:1.6.0'
+          # Add Internet permission to the main manifest (also used outside debug).
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          ns = 'http://schemas.android.com/apk/res/android'
+          key = '{' + ns + '}name'
+          ET.register_namespace('android', ns)
+          tree = ET.parse(p)
+          root = tree.getroot()
+          if not any(x.get(key) == 'android.permission.INTERNET' for x in root.findall('uses-permission')):
+              root.insert(0, ET.Element('uses-permission', {key: 'android.permission.INTERNET'}))
+          tree.write(p, encoding='utf-8', xml_declaration=True)
+          PY
+      - name: Analyze Dart source
+        working-directory: app
+        run: flutter analyze --no-fatal-infos lib/main.dart
+      - name: Test JSON and HTTP failure handling with mock data
+        working-directory: app
+        shell: bash
+        run: |
+          # Replace Flutter's generated counter-app test with lesson tests.
+          rm -f test/widget_test.dart
+          mkdir -p test
+          cat > test/session10_test.dart <<'DART'
+          import 'dart:convert';
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:http/testing.dart';
+          import 'package:session10_quakes/main.dart';
+
+          void main() {
+            test('sorts newest first and retains numeric magnitude', () {
+              final f = QuakeFeed.parse(sampleJson);
+              expect(f.receivedCount, 2);
+              expect(f.events.map((x) => x.id), ['sample-2', 'sample-1']);
+              expect(f.events.first.mag, 5.0);
+              expect(jst(1767225600000), '2026-01-01 09:00:00 JST');
+            });
+            test('empty valid feed differs from malformed JSON', () {
+              final root = jsonDecode(sampleJson) as Map<String, dynamic>;
+              root['features'] = [];
+              expect(QuakeFeed.parse(jsonEncode(root)).events, isEmpty);
+              expect(() => QuakeFeed.parse('not JSON'), throwsFormatException);
+              expect(() => QuakeFeed.parse('{}'), throwsFormatException);
+            });
+            test('handles null magnitude and excludes non-earthquake events', () {
+              final root = jsonDecode(sampleJson) as Map<String, dynamic>;
+              final items = root['features'] as List;
+              items[0]['properties']['mag'] = null;
+              items[1]['properties']['type'] = 'explosion';
+              final f = QuakeFeed.parse(jsonEncode(root));
+              expect(f.receivedCount, 2);
+              expect(f.events.single.mag, isNull);
+            });
+            test('GET 200 with valid JSON succeeds', () async {
+              final c = MockClient((r) async {
+                expect(r.method, 'GET');
+                expect(r.url.toString(), feedUrl);
+                return http.Response(sampleJson, 200);
+              });
+              addTearDown(c.close);
+              expect((await fetchFeed(c)).events.length, 2);
+            });
+            test('HTTP 503 is an error even with valid JSON', () async {
+              final c = MockClient((r) async => http.Response(sampleJson, 503));
+              addTearDown(c.close);
+              await expectLater(fetchFeed(c), throwsFormatException);
+            });
+            test('HTTP 200 with invalid JSON is an error', () async {
+              final c = MockClient((r) async => http.Response('not JSON', 200));
+              addTearDown(c.close);
+              await expectLater(fetchFeed(c), throwsFormatException);
+            });
+          }
+          DART
+          flutter test test/session10_test.dart
+      - name: Build debug APK
+        working-directory: app
+        run: flutter build apk --debug
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: session10-quakes-android-debug-apk
+          path: app/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: session10-build-${{ github.run_number }}
+          name: "Session 10 Debug APK (Build #${{ github.run_number }})"
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: app/build/app/outputs/flutter-apk/app-debug.apk
